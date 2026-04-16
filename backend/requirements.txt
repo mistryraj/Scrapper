@@ -1,0 +1,9 @@
+fastapi
+uvicorn[standard]
+requests
+beautifulsoup4
+lxml
+fake-useragent
+selenium
+webdriver-manager
+undetected-chromedriver
