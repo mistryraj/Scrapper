@@ -5,13 +5,13 @@ import time
 import json
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, asdict
-from typing import List, Optional
-from urllib.parse import quote_plus, urljoin
+from typing import Any, Dict, List, Optional
+from urllib.parse import quote_plus, unquote, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
 from fake_useragent import UserAgent
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
 import undetected_chromedriver as uc
 from selenium import webdriver
@@ -22,7 +22,11 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
 
-app = FastAPI(title="Product Scraper API", version="0.1.0")
+API_VERSION = "0.2.0"
+SEARCH_CACHE_TTL_SECONDS = 15 * 60
+SEARCH_CACHE: Dict[str, Dict[str, Any]] = {}
+
+app = FastAPI(title="Product Scraper API", version=API_VERSION)
 
 app.add_middleware(
     CORSMiddleware,
@@ -31,6 +35,26 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+def _search_cache_key(query: str, limit: int) -> str:
+    return f"{query.strip().lower()}::{limit}"
+
+
+def _get_cached_payload(query: str, limit: int) -> Optional[dict]:
+    key = _search_cache_key(query, limit)
+    entry = SEARCH_CACHE.get(key)
+    if not entry:
+        return None
+    if time.time() - entry["ts"] > SEARCH_CACHE_TTL_SECONDS:
+        SEARCH_CACHE.pop(key, None)
+        return None
+    return dict(entry["payload"])
+
+
+def _set_cached_payload(query: str, limit: int, payload: dict) -> None:
+    key = _search_cache_key(query, limit)
+    SEARCH_CACHE[key] = {"ts": time.time(), "payload": dict(payload)}
 
 
 @dataclass
@@ -53,7 +77,7 @@ class ScraperError(Exception):
 
 
 class BaseScraper:
-    timeout_seconds = 30
+    timeout_seconds = 12
 
     def __init__(self) -> None:
         self.ua = UserAgent()
@@ -108,7 +132,7 @@ class BaseScraper:
                 continue
 
     @staticmethod
-    def _wait_for_any(driver: webdriver.Chrome, selectors: List[str], timeout: int = 25) -> bool:
+    def _wait_for_any(driver: webdriver.Chrome, selectors: List[str], timeout: int = 6) -> bool:
         end_at = time.time() + timeout
         while time.time() < end_at:
             for selector in selectors:
@@ -119,7 +143,7 @@ class BaseScraper:
         return False
 
     @staticmethod
-    def _scroll_to_load(driver: webdriver.Chrome, steps: int = 3) -> None:
+    def _scroll_to_load(driver: webdriver.Chrome, steps: int = 1) -> None:
         for i in range(1, steps + 1):
             driver.execute_script(f"window.scrollTo(0, document.body.scrollHeight * {i / steps});")
             time.sleep(random.uniform(0.35, 0.75))
@@ -135,8 +159,8 @@ class BaseScraper:
             raise ScraperError(f"Browser failed to open {url}: {exc}") from exc
 
         self._close_popups(driver)
-        self._wait_for_any(driver, wait_selectors, timeout=12)
-        self._scroll_to_load(driver, steps=3)
+        self._wait_for_any(driver, wait_selectors, timeout=6)
+        self._scroll_to_load(driver, steps=1)
         self._close_popups(driver)
         return driver
 
@@ -151,11 +175,11 @@ class BaseScraper:
             headers["Referer"] = referer
         return headers
 
-    def _fetch_html(self, url: str, referer: Optional[str] = None, retries: int = 2) -> str:
+    def _fetch_html(self, url: str, referer: Optional[str] = None, retries: int = 1) -> str:
         last_error = None
         for attempt in range(1, retries + 1):
             try:
-                response = self.session.get(url, headers=self._request_headers(referer=referer), timeout=25)
+                response = self.session.get(url, headers=self._request_headers(referer=referer), timeout=8)
                 if response.status_code >= 400:
                     raise ScraperError(f"status={response.status_code} for {url}")
                 return response.text
@@ -204,6 +228,36 @@ class BaseScraper:
         for candidate in candidates:
             if candidate and not self._is_placeholder_image(candidate):
                 return candidate
+        return None
+
+    @staticmethod
+    def _clean_product_name(name: Optional[str], url: Optional[str] = None) -> Optional[str]:
+        value = (name or "").strip()
+        if value and value.lower() != "unknown product" and len(value) >= 6:
+            return re.sub(r"\s+", " ", value).strip()
+
+        if url:
+            try:
+                path = unquote(urlparse(url).path or "")
+                parts = [p for p in path.split("/") if p]
+                slug = ""
+                if "dp" in parts:
+                    dp_idx = parts.index("dp")
+                    if dp_idx > 0:
+                        slug = parts[dp_idx - 1]
+                elif "p" in parts:
+                    p_idx = parts.index("p")
+                    if p_idx > 0:
+                        slug = parts[p_idx - 1]
+                elif parts:
+                    slug = parts[-1]
+
+                cleaned = re.sub(r"[-_]+", " ", slug).strip()
+                cleaned = re.sub(r"\s+", " ", cleaned)
+                if len(cleaned) >= 6 and "itm" not in cleaned.lower():
+                    return cleaned
+            except Exception:
+                pass
         return None
 
     @staticmethod
@@ -364,6 +418,29 @@ class AmazonScraper(BaseScraper):
 
     def search(self, query: str, limit: int = 10) -> List[Product]:
         search_url = f"{self.base_url}/s?k={quote_plus(query)}"
+        products: List[Product] = []
+        skip_selenium = False
+
+        # Fast path: plain HTTP parse is much faster than browser automation.
+        try:
+            html = self._fetch_html(search_url, referer=self.base_url, retries=1)
+            if not self._looks_blocked(html):
+                products = self._parse_from_html(html, limit=limit)
+            else:
+                skip_selenium = True
+        except ScraperError as exc:
+            # If the source is explicitly blocking us, Selenium retry is usually wasted time.
+            if "status=403" in str(exc):
+                skip_selenium = True
+        except Exception:
+            products = []
+
+        if products:
+            return products[:limit]
+        if skip_selenium:
+            raise ScraperError(f"Amazon blocked query '{query}'")
+
+        # Fallback path: only use Selenium when HTTP parsing is insufficient.
         driver = self._open_page(
             search_url,
             wait_selectors=["div[data-component-type='s-search-result']", "div.s-result-item[data-asin]"],
@@ -373,18 +450,19 @@ class AmazonScraper(BaseScraper):
             if self._looks_blocked(html):
                 raise ScraperError(f"Amazon blocked query '{query}'")
 
-            products = self._parse_from_html(html, limit=limit)
+            fallback = self._parse_from_html(html, limit=limit)
+            if fallback and len(fallback) > len(products):
+                products = fallback
             if len(products) < min(limit, 3):
-                fallback = self._parse_from_anchors(driver, limit=limit)
-                if fallback:
-                    products = fallback if len(fallback) > len(products) else products
-
-            if not products:
-                raise ScraperError(f"No Amazon products parsed for query '{query}'")
-            self._enrich_missing_images(products, max_items=3)
-            return products[:limit]
+                anchors = self._parse_from_anchors(driver, limit=limit)
+                if anchors and len(anchors) > len(products):
+                    products = anchors
         finally:
             driver.quit()
+
+        if not products:
+            raise ScraperError(f"No Amazon products parsed for query '{query}'")
+        return products[:limit]
 
 
 class FlipkartScraper(BaseScraper):
@@ -424,7 +502,10 @@ class FlipkartScraper(BaseScraper):
             seen.add(url)
 
             card_text = card.get_text(" ", strip=True)
-            name = name_el.get_text(strip=True) if name_el else url_el.get("title", "").strip() or "Unknown product"
+            raw_name = name_el.get_text(strip=True) if name_el else url_el.get("title", "").strip()
+            name = self._clean_product_name(raw_name, url)
+            if not name:
+                continue
             products.append(
                 Product(
                     source="flipkart",
@@ -494,9 +575,13 @@ class FlipkartScraper(BaseScraper):
         if price is None:
             return None
 
+        name = self._clean_product_name(name_el.get_text(strip=True) if name_el else fallback_name, url)
+        if not name:
+            return None
+
         return Product(
             source="flipkart",
-            name=name_el.get_text(strip=True) if name_el else fallback_name,
+            name=name,
             price=price,
             rating=self._clean_rating(rating_el.get_text(strip=True) if rating_el else text_blob),
             reviews_count=self._clean_reviews(reviews_el.get_text(strip=True) if reviews_el else text_blob),
@@ -562,7 +647,8 @@ class FlipkartScraper(BaseScraper):
                 pass
 
             if not name or len(name) < 8:
-                name = (card_text.split("₹")[0].strip()[:120] if card_text else "Unknown product")
+                name = card_text.split("₹")[0].strip()[:120] if card_text else ""
+            name = self._clean_product_name(name, href)
             price = self._clean_price(card_text)
             if not name or price is None:
                 continue
@@ -587,6 +673,29 @@ class FlipkartScraper(BaseScraper):
             f"{self.base_url}/search?q={quote_plus(query)}"
             "&otracker=search&otracker1=search&marketplace=FLIPKART"
         )
+        products: List[Product] = []
+        skip_selenium = False
+
+        # Fast path: use direct HTTP first.
+        try:
+            html = self._fetch_html(search_url, referer=self.base_url, retries=1)
+            if not self._looks_blocked(html):
+                products = self._parse_from_html(html, limit=limit)
+            else:
+                skip_selenium = True
+        except ScraperError as exc:
+            # Flipkart commonly returns 403 to bots; avoid long Selenium retries in that case.
+            if "status=403" in str(exc):
+                skip_selenium = True
+        except Exception:
+            products = []
+
+        if products:
+            return products[:limit]
+        if skip_selenium:
+            raise ScraperError(f"Flipkart blocked query '{query}'")
+
+        # Fallback path: Selenium only if needed.
         driver = self._open_page(
             search_url,
             wait_selectors=["a[href*='/p/']", "div[data-id]", "div._1AtVbE"],
@@ -596,21 +705,19 @@ class FlipkartScraper(BaseScraper):
             if self._looks_blocked(html):
                 raise ScraperError(f"Flipkart blocked query '{query}'")
 
-            products = self._parse_from_html(html, limit=limit)
+            fallback = self._parse_from_html(html, limit=limit)
+            if fallback and len(fallback) > len(products):
+                products = fallback
             if len(products) < min(limit, 3):
-                fallback = self._parse_via_ldjson_product_pages(html, limit=limit)
-                if fallback:
-                    products = fallback if len(fallback) > len(products) else products
-            if len(products) < min(limit, 3):
-                fallback = self._parse_from_anchors(driver, limit=limit)
-                if fallback:
-                    products = fallback if len(fallback) > len(products) else products
-
-            if not products:
-                raise ScraperError(f"No Flipkart products parsed for query '{query}'")
-            return products[:limit]
+                anchors = self._parse_from_anchors(driver, limit=limit)
+                if anchors and len(anchors) > len(products):
+                    products = anchors
         finally:
             driver.quit()
+
+        if not products:
+            raise ScraperError(f"No Flipkart products parsed for query '{query}'")
+        return products[:limit]
 
 
 def compute_trend_score(product: Product) -> float:
@@ -634,7 +741,23 @@ def pick_top(items: List[dict], key: str, n: int = 5) -> List[dict]:
 
 @app.get("/health")
 def health() -> dict:
-    return {"status": "ok"}
+    return {
+        "status": "ok",
+        "service": app.title,
+        "api_version": API_VERSION,
+    }
+
+
+@app.get("/")
+def root() -> dict:
+    return {
+        "service": app.title,
+        "status": "running",
+        "api_version": API_VERSION,
+        "health": "/health",
+        "search_example": "/search?q=iphone&limit=5",
+        "docs": "/docs",
+    }
 
 
 @app.get("/search")
@@ -658,7 +781,7 @@ def search_products(
                 executor.submit(flipkart.search, q, limit): "flipkart",
             }
 
-            done, not_done = wait(future_to_source.keys(), timeout=28)
+            done, not_done = wait(future_to_source.keys(), timeout=20)
 
             for future in done:
                 source = future_to_source[future]
@@ -682,23 +805,52 @@ def search_products(
             executor.shutdown(wait=False, cancel_futures=True)
 
         if not amazon_results and not flipkart_results:
-            detail = "Both sources failed. " + (" | ".join(source_errors) if source_errors else "Try again later.")
-            raise HTTPException(status_code=502, detail=detail)
+            cached = _get_cached_payload(q, limit)
+            if cached:
+                cached["warnings"] = source_errors + [
+                    "Live sources are temporarily unavailable; showing cached results."
+                ]
+                cached["cached"] = True
+                return cached
+
+            return {
+                "query": q,
+                "total_results": 0,
+                "results": [],
+                "trending_products": [],
+                "best_selling_products": [],
+                "warnings": source_errors + ["No products available right now. Please retry in a moment."],
+                "cached": False,
+            }
 
         all_products = enrich_products(amazon_results + flipkart_results)
         trending = pick_top(all_products, "trend_score", n=5)
         best_selling = pick_top(all_products, "reviews_count", n=5)
 
-        return {
+        payload = {
             "query": q,
             "total_results": len(all_products),
             "results": all_products,
             "trending_products": trending,
             "best_selling_products": best_selling,
             "warnings": source_errors,
+            "cached": False,
         }
-    except HTTPException:
-        raise
+        _set_cached_payload(q, limit, payload)
+        return payload
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Unexpected error: {exc}") from exc
+        cached = _get_cached_payload(q, limit)
+        if cached:
+            cached["warnings"] = [f"Unexpected error: {exc}", "Showing cached results."]
+            cached["cached"] = True
+            return cached
+        return {
+            "query": q,
+            "total_results": 0,
+            "results": [],
+            "trending_products": [],
+            "best_selling_products": [],
+            "warnings": [f"Unexpected error: {exc}"],
+            "cached": False,
+        }
 
